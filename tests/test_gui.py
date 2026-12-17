@@ -120,3 +120,60 @@ def test_saving_progress_updates_tooltip_and_menu(tray):
     tray.on_save_progress(0.42)
     assert tray.tray_icon.toolTip() == "Saving recording... 42%"
     assert tray.action_stop.text() == "Saving... 42%"
+
+
+def test_arm_records_loopback_and_stops_when_quiet(tray, fake_sc, tmp_path):
+    fake_sc.loop.amplitude = 0.0
+    fake_sc.mic.amplitude = 0.9  # the microphone must not trip a loopback arm
+    tray.settings_window.combo_audio_source.setCurrentText("Loopback")
+    tray.settings_window.spin_audio_silence.setValue(400)
+    tray.arm_audio()
+    assert wait_for(lambda: tray._armed_waiting())
+    assert "Loopback" in tray.tray_icon.toolTip()
+    assert "waiting for audio" in tray.tray_icon.toolTip()
+    time.sleep(0.25)
+    assert tray._armed_waiting()
+    fake_sc.loop.amplitude = 0.5
+    assert wait_for(lambda: tray.tray_icon.toolTip().startswith("Recording (Loopback)"))
+    time.sleep(0.15)
+    fake_sc.loop.amplitude = 0.0
+    assert wait_for(lambda: tray.recorder is None)
+    saved = list((tmp_path / "out").iterdir())
+    assert len(saved) == 1
+    assert saved[0].stat().st_size > 0
+    assert tray.tray_icon.toolTip() == "Simple Audio Recorder (Idle)"
+
+
+def test_disarm_from_tray_and_stop_saves_nothing(tray, fake_sc, tmp_path):
+    fake_sc.loop.amplitude = 0.0
+    fake_sc.mic.amplitude = 0.0
+
+    def no_files():
+        out = tmp_path / "out"
+        return (not out.exists()) or list(out.iterdir()) == []
+
+    tray.arm_audio()
+    assert wait_for(lambda: tray._armed_waiting())
+    tray.on_tray_activated(gui.QSystemTrayIcon.ActivationReason.Trigger)
+    assert wait_for(lambda: tray.recorder is None)
+    assert no_files()
+
+    tray.arm_audio()
+    assert wait_for(lambda: tray._armed_waiting())
+    tray.on_hotkey("stop")
+    assert wait_for(lambda: tray.recorder is None)
+    assert no_files()
+
+
+def test_record_hotkey_while_armed_starts_without_audio(tray, fake_sc, tmp_path):
+    fake_sc.loop.amplitude = 0.0
+    tray.settings_window.spin_audio_silence.setValue(5000)
+    tray.arm_audio()
+    assert wait_for(lambda: tray._armed_waiting())
+    tray.on_hotkey("loopback")
+    assert wait_for(lambda: tray.tray_icon.toolTip().startswith("Recording (Loopback)"))
+    tray.stop_recording()
+    assert wait_for(lambda: tray.recorder is None)
+    saved = list((tmp_path / "out").iterdir())
+    assert len(saved) == 1
+    assert saved[0].stat().st_size > 0

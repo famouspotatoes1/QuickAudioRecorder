@@ -7,7 +7,7 @@ import time
 from PyQt6.QtWidgets import (QApplication, QSystemTrayIcon, QMenu, QMainWindow, 
                              QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, 
                              QPushButton, QFileDialog, QMessageBox, QGroupBox, 
-                             QLineEdit, QFormLayout, QCheckBox, QSpinBox)
+                             QLineEdit, QFormLayout, QCheckBox, QSpinBox, QScrollArea)
 from PyQt6.QtGui import QIcon, QAction, QColor, QPixmap, QPainter, QBrush, QKeySequence
 from PyQt6.QtCore import pyqtSignal, QObject, Qt, QUrl, QMimeData, QDir, QEvent, QTimer
 import soundcard as sc
@@ -30,6 +30,7 @@ class SignalManager(QObject):
     progress = pyqtSignal(float)
     hotkey = pyqtSignal(str)
     recording_notice = pyqtSignal(str)  # device lost while recording
+    audio_started = pyqtSignal()  # armed session heard a rise
 
 class HotkeyEdit(QLineEdit):
     """
@@ -110,7 +111,7 @@ class SettingsWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings - Simple Audio Recorder")
-        self.setGeometry(100, 100, 500, 600)
+        self.setGeometry(100, 100, 520, 720)
         
         self.init_ui()
         self.load_settings()
@@ -119,7 +120,10 @@ class SettingsWindow(QMainWindow):
         layout = QVBoxLayout()
         container = QWidget()
         container.setLayout(layout)
-        self.setCentralWidget(container)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(container)
+        self.setCentralWidget(scroll)
 
         # Microphone
         group_mic = QGroupBox("Input Device")
@@ -169,6 +173,47 @@ class SettingsWindow(QMainWindow):
         layout_tray.addRow(self.chk_notifications)
         group_tray.setLayout(layout_tray)
         layout.addWidget(group_tray)
+
+        # Audio trigger: arm from the tray, then the next rise starts the take.
+        group_audio = QGroupBox("Audio Trigger")
+        group_audio.setToolTip(
+            "Arm from the tray menu. Loopback records what you hear through the speakers or earpiece. "
+            "Recording starts when that audio rises, and can stop when it stays quiet."
+        )
+        layout_audio = QFormLayout()
+        self.combo_audio_source = QComboBox()
+        self.combo_audio_source.addItems(["Loopback", "Microphone", "Both"])
+        self.combo_audio_source.setCurrentText("Loopback")
+        self.combo_audio_source.setToolTip("Loopback is the audio playing through your earpiece.")
+        layout_audio.addRow("When armed, record:", self.combo_audio_source)
+        self.spin_audio_threshold = QSpinBox()
+        self.spin_audio_threshold.setRange(-60, -6)
+        self.spin_audio_threshold.setSuffix(" dB")
+        self.spin_audio_threshold.setValue(-35)
+        self.spin_audio_threshold.setToolTip("Lower this if a quiet track never starts the recording.")
+        layout_audio.addRow("Start above:", self.spin_audio_threshold)
+        self.chk_audio_stop = QCheckBox("Stop when audio goes quiet")
+        self.chk_audio_stop.setChecked(True)
+        self.spin_audio_stop_threshold = QSpinBox()
+        self.spin_audio_stop_threshold.setRange(-90, -6)
+        self.spin_audio_stop_threshold.setSuffix(" dB")
+        self.spin_audio_stop_threshold.setValue(-50)
+        self.spin_audio_stop_threshold.setToolTip(
+            "End the take only after the audio stays under this level. "
+            "Set it lower than Start above so a quiet passage does not stop the recording."
+        )
+        self.spin_audio_silence = QSpinBox()
+        self.spin_audio_silence.setRange(100, 10000)
+        self.spin_audio_silence.setSingleStep(100)
+        self.spin_audio_silence.setSuffix(" ms")
+        self.spin_audio_silence.setValue(600)
+        self.chk_audio_stop.toggled.connect(self.spin_audio_stop_threshold.setEnabled)
+        self.chk_audio_stop.toggled.connect(self.spin_audio_silence.setEnabled)
+        layout_audio.addRow(self.chk_audio_stop)
+        layout_audio.addRow("Stop below:", self.spin_audio_stop_threshold)
+        layout_audio.addRow("Quiet for:", self.spin_audio_silence)
+        group_audio.setLayout(layout_audio)
+        layout.addWidget(group_audio)
 
         # Post-Processing
         group_post = QGroupBox("Post-Processing & Clipboard")
@@ -252,6 +297,17 @@ class SettingsWindow(QMainWindow):
                 self.chk_delete.setChecked(data.get("delete_after", False))
                 self.chk_delete.setEnabled(self.chk_clipboard.isChecked())
 
+                source = data.get("audio_trigger_source", "Loopback")
+                if self.combo_audio_source.findText(source) >= 0:
+                    self.combo_audio_source.setCurrentText(source)
+                self.spin_audio_threshold.setValue(data.get("audio_threshold_db", -35))
+                self.chk_audio_stop.setChecked(data.get("audio_stop_on_silence", True))
+                self.spin_audio_stop_threshold.setValue(data.get("audio_stop_threshold_db", -50))
+                self.spin_audio_silence.setValue(data.get("audio_silence_ms", 600))
+                stop_on = self.chk_audio_stop.isChecked()
+                self.spin_audio_stop_threshold.setEnabled(stop_on)
+                self.spin_audio_silence.setEnabled(stop_on)
+
                 self.hk_mic.setText(data.get("hk_mic", ""))
                 self.hk_loop.setText(data.get("hk_loop", ""))
                 self.hk_both.setText(data.get("hk_both", ""))
@@ -284,7 +340,12 @@ class SettingsWindow(QMainWindow):
             "hk_mic": self.hk_mic.text(),
             "hk_loop": self.hk_loop.text(),
             "hk_both": self.hk_both.text(),
-            "hk_stop": self.hk_stop.text()
+            "hk_stop": self.hk_stop.text(),
+            "audio_trigger_source": self.combo_audio_source.currentText(),
+            "audio_threshold_db": self.spin_audio_threshold.value(),
+            "audio_stop_threshold_db": self.spin_audio_stop_threshold.value(),
+            "audio_stop_on_silence": self.chk_audio_stop.isChecked(),
+            "audio_silence_ms": self.spin_audio_silence.value()
         }
 
 class TrayApplication(QObject):
@@ -301,6 +362,7 @@ class TrayApplication(QObject):
         self.save_percent = -1
         self.signals.hotkey.connect(self.on_hotkey)
         self.signals.recording_notice.connect(self.on_recording_notice)
+        self.signals.audio_started.connect(self.on_audio_started)
 
         # ticks while recording: elapsed time in the tooltip, auto stop
         self.rec_timer = QTimer(self)
@@ -310,6 +372,7 @@ class TrayApplication(QObject):
 
         self.icon_idle_path = resource_path("icon_idle.png")
         self.icon_rec_path = resource_path("icon_rec.png")
+        self.icon_armed_path = resource_path("icon_armed.png")
         self.generate_icons()
             
         self.tray_icon = QSystemTrayIcon(QIcon(self.icon_idle_path), self.app)
@@ -322,7 +385,7 @@ class TrayApplication(QObject):
         self.settings_window = SettingsWindow()
         self.settings_window.settings_saved.connect(self.register_hotkeys)
         
-        self.notify("Ready", "Left-click to toggle recording.", QSystemTrayIcon.MessageIcon.Information, 2000)
+        self.notify("Ready", "Left-click to record. Arm from the menu to wait for audio.", QSystemTrayIcon.MessageIcon.Information, 2000)
         self.register_hotkeys()
 
     def generate_icons(self):
@@ -350,6 +413,17 @@ class TrayApplication(QObject):
             painter.end()
             pix.save(self.icon_rec_path)
 
+        if not os.path.exists(self.icon_armed_path):
+            pix = QPixmap(64, 64)
+            pix.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(pix)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setBrush(QBrush(QColor(224, 160, 0)))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawEllipse(4, 4, 56, 56)
+            painter.end()
+            pix.save(self.icon_armed_path)
+
     def build_menu(self):
         self.menu = QMenu()
         self.action_record_mic = QAction("Start Recording (Mic)", self)
@@ -358,6 +432,10 @@ class TrayApplication(QObject):
         self.action_record_loop.triggered.connect(lambda: self.start_recording("loopback"))
         self.action_record_both = QAction("Start Recording (Both)", self)
         self.action_record_both.triggered.connect(lambda: self.start_recording("both"))
+        self.action_arm = QAction("Arm for Audio Trigger", self)
+        self.action_arm.setCheckable(True)
+        self.action_arm.setToolTip("Wait until the audio rises, then record. Stop by hand, or when it goes quiet.")
+        self.action_arm.triggered.connect(self.on_arm_toggled)
         self.action_stop = QAction("Stop Recording", self)
         self.action_stop.triggered.connect(self.stop_recording)
         self.action_stop.setEnabled(False)
@@ -369,6 +447,7 @@ class TrayApplication(QObject):
         self.menu.addAction(self.action_record_mic)
         self.menu.addAction(self.action_record_loop)
         self.menu.addAction(self.action_record_both)
+        self.menu.addAction(self.action_arm)
         self.menu.addAction(self.action_stop)
         self.menu.addSeparator()
         self.menu.addAction(self.action_settings)
@@ -392,6 +471,13 @@ class TrayApplication(QObject):
         except Exception as e: print(f"Failed to register hotkeys: {e}")
 
     def on_hotkey(self, mode):
+        # While armed, space-style record keys start the take now; Stop disarms.
+        if self._armed_waiting():
+            if mode == "stop":
+                self.stop_recording()
+            else:
+                self.recorder.trigger()
+            return
         # a record hotkey pressed again stops the recording
         if mode == "stop" or (self.recorder and self.recorder.is_alive()):
             self.stop_recording()
@@ -404,7 +490,7 @@ class TrayApplication(QObject):
 
     def on_tray_activated(self, reason):
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
-            if self.recorder and self.recorder.is_alive():
+            if self._armed_waiting() or (self.recorder and self.recorder.is_alive()):
                 self.stop_recording()
             else:
                 settings = self.settings_window.get_settings()
@@ -420,54 +506,159 @@ class TrayApplication(QObject):
         self.settings_window.raise_()
         self.settings_window.activateWindow()
 
-    def start_recording(self, mode="mic"):
-        if self.recorder and self.recorder.is_alive(): return
-        self.last_mode = mode    
-        settings = self.settings_window.get_settings()
-        target_id = settings['device_id']
-        
-        def finish_callback(path, error):
-            self.signals.recording_finished.emit(path if path else "", error if error else "")
+    def _selected_input_label(self):
+        name = (self.settings_window.combo_mic.currentText() or "").strip()
+        return name or "Input"
 
-        self.recorder = AudioRecorder(
-            mic_id=target_id,
+    def _audio_mode(self):
+        settings = self.settings_window.get_settings()
+        return {
+            "Microphone": "mic",
+            "Loopback": "loopback",
+            "Both": "both",
+        }.get(settings.get("audio_trigger_source", "Loopback"), "loopback")
+
+    def _armed_waiting(self):
+        rec = self.recorder
+        return bool(rec and rec.is_alive() and rec.gated and not rec.started.is_set())
+
+    def _set_start_actions(self, enabled):
+        self.action_record_mic.setEnabled(enabled)
+        self.action_record_loop.setEnabled(enabled)
+        self.action_record_both.setEnabled(enabled)
+
+    def _set_arm_checked(self, checked):
+        # Programmatic checks must not look like a menu click.
+        self.action_arm.blockSignals(True)
+        self.action_arm.setChecked(checked)
+        self.action_arm.blockSignals(False)
+
+    def _make_recorder(self, mode, gated=False):
+        settings = self.settings_window.get_settings()
+        silence_s = (settings["audio_silence_ms"] / 1000.0) if settings["audio_stop_on_silence"] else 0
+
+        def finish_callback(path, error, rec=None):
+            if self.recorder is not None and self.recorder is not rec:
+                return
+            self.signals.recording_finished.emit(path or "", error or "")
+
+        def started_callback(rec=None):
+            if self.recorder is rec:
+                self.signals.audio_started.emit()
+
+        def auto_stop(rec=None):
+            if self.recorder is rec:
+                self.signals.saving.emit()
+
+        recorder = AudioRecorder(
+            mic_id=settings['device_id'],
             source_mode=mode,
             output_folder=settings['output_folder'],
             output_format=settings['format'],
             normalize=settings['normalize'],
             mono=settings['mono'],
-            on_finish_callback=finish_callback,
+            on_finish_callback=lambda path, error: finish_callback(path, error, recorder),
             on_progress=self.signals.progress.emit,
-            on_notice=self.signals.recording_notice.emit
+            on_notice=self.signals.recording_notice.emit,
+            gated=gated,
+            threshold_db=settings["audio_threshold_db"],
+            stop_threshold_db=settings["audio_stop_threshold_db"],
+            silence_s=silence_s if gated else 0,
+            on_triggered=lambda: started_callback(recorder),
+            on_auto_stop=lambda: auto_stop(recorder),
+            input_name=self._selected_input_label()
         )
-        self.recorder.start()
-        self.action_record_mic.setEnabled(False)
-        self.action_record_loop.setEnabled(False)
-        self.action_record_both.setEnabled(False)
+        return recorder
+
+    def _show_recording(self, mode):
+        self._set_start_actions(False)
+        self.action_arm.setEnabled(False)
+        self._set_arm_checked(False)
         self.action_stop.setEnabled(True)
-        self.tray_icon.setIcon(QIcon(self.icon_rec_path)) 
+        self.action_stop.setText("Stop Recording")
+        self.rec_label = mode
+        self.tray_icon.setIcon(QIcon(self.icon_rec_path))
         self.tray_icon.setToolTip(f"Recording ({mode}) 00:00")
         self.rec_started = time.monotonic()
         self.rec_timer.start()
+
+    def _show_armed(self, mode):
+        self._set_start_actions(False)
+        self.action_arm.setEnabled(True)
+        self._set_arm_checked(True)
+        self.action_stop.setEnabled(True)
+        self.action_stop.setText("Disarm")
+        self.tray_icon.setIcon(QIcon(self.icon_armed_path))
+        self.tray_icon.setToolTip(f"Armed ({mode}) — waiting for audio")
+
+    def on_arm_toggled(self, checked):
+        if checked:
+            if not self.arm_audio():
+                self._set_arm_checked(False)
+        elif self._armed_waiting():
+            self.stop_recording()
+
+    def arm_audio(self):
+        if self.recorder and self.recorder.is_alive():
+            return False
+        mode = self._audio_mode()
+        self.last_mode = mode
+        labels = {"mic": "Microphone", "loopback": "Loopback", "both": "Both"}
+        self.armed_label = labels.get(mode, "Loopback")
+        self.recorder = self._make_recorder(mode, gated=True)
+        self.recorder.start()
+        self._show_armed(self.armed_label)
+        heard = "what you hear" if mode != "mic" else self._selected_input_label()
+        self.notify("Armed", f"Waiting for {heard}.", QSystemTrayIcon.MessageIcon.Information, 2000)
+        return True
+
+    def on_audio_started(self):
+        rec = self.recorder
+        if not rec or rec.cancelled or not rec.started.is_set():
+            return
+        label = self.armed_label or rec.source_mode
+        self._show_recording(label)
+        self.notify("Started", f"Recording {label}", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
+
+    def start_recording(self, mode="mic"):
+        if self.recorder and self.recorder.is_alive(): return
+        self.last_mode = mode
+        self.recorder = self._make_recorder(mode, gated=False)
+        self.recorder.start()
+        self._show_recording(mode)
         self.notify("Started", f"Recording {mode}", QSystemTrayIcon.MessageIcon.NoIcon, 1000)
 
     def on_recording_tick(self):
         elapsed = int(time.monotonic() - self.rec_started)
         minutes, seconds = divmod(elapsed, 60)
-        self.tray_icon.setToolTip(f"Recording ({self.last_mode}) {minutes:02d}:{seconds:02d}")
+        label = getattr(self, "rec_label", None) or self.last_mode
+        self.tray_icon.setToolTip(f"Recording ({label}) {minutes:02d}:{seconds:02d}")
         limit = self.settings_window.get_settings()["auto_stop_min"]
         if limit and elapsed >= limit * 60:
             self.stop_recording()
 
     def stop_recording(self):
-        if self.recorder and not self.recorder.stop_event.is_set():
-            self.recorder.stop()
+        rec = self.recorder
+        if not rec or rec.stop_event.is_set():
+            return
+        rec.stop()
+        # Re-check after stop(): a rise can land between the click and the call,
+        # and that take should be saved instead of discarded.
+        if rec.cancelled and not rec.started.is_set():
+            # The device is still closing; the finish callback re-enables the menu.
+            self._set_arm_checked(False)
+            self.action_stop.setEnabled(False)
+            self.action_stop.setText("Stop Recording")
+            self.tray_icon.setIcon(QIcon(self.icon_idle_path))
+            self.tray_icon.setToolTip("Simple Audio Recorder (Idle)")
+        else:
             # hotkeys call this from the keyboard thread, so update the UI via a signal
             self.signals.saving.emit()
 
     def on_saving(self):
         self.rec_timer.stop()
         # Encoding a long recording takes a while, show right away that the click worked
+        self.action_arm.setEnabled(False)
         self.action_stop.setEnabled(False)
         self.save_percent = -1
         self.on_save_progress(0.0)
@@ -506,18 +697,19 @@ class TrayApplication(QObject):
 
     def on_recording_finished(self, path, error):
         self.rec_timer.stop()
-        self.action_record_mic.setEnabled(True)
-        self.action_record_loop.setEnabled(True)
-        self.action_record_both.setEnabled(True)
+        self._set_start_actions(True)
+        self.action_arm.setEnabled(True)
+        self._set_arm_checked(False)
         self.action_stop.setEnabled(False)
         self.action_stop.setText("Stop Recording")
         self.tray_icon.setIcon(QIcon(self.icon_idle_path))
         self.tray_icon.setToolTip("Simple Audio Recorder (Idle)")
         self.recorder = None
-        
-        # a partial recording comes back with a path and an error, keep it and warn
-        if error and not (path and os.path.exists(path)):
-            self.tray_icon.showMessage("Error", f"Recording failed: {error}", QSystemTrayIcon.MessageIcon.Critical, 4000)
+
+        # disarmed before any audio, or a failure with nothing saved
+        if not path or not os.path.exists(path):
+            if error:
+                self.tray_icon.showMessage("Error", f"Recording failed: {error}", QSystemTrayIcon.MessageIcon.Critical, 4000)
             return
             
         settings = self.settings_window.get_settings()

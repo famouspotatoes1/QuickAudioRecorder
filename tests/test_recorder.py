@@ -1,9 +1,12 @@
 import os
+import threading
+import time
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+import audio_recorder
 from conftest import dominant_freq, record
 
 
@@ -157,3 +160,192 @@ def test_saving_reports_progress_up_to_done(fake_sc, tmp_path, normalize):
     assert not error
     assert steps == sorted(steps)
     assert steps[-1] == 1.0
+
+
+def _gated(tmp_path, mode, on_started, on_finish, silence_s=0.3, output_format="wav",
+          threshold_db=-35, stop_threshold_db=-50, **kwargs):
+    rec = audio_recorder.AudioRecorder(
+        mic_id="Fake Mic", source_mode=mode, output_folder=str(tmp_path),
+        output_format=output_format, gated=True, threshold_db=threshold_db,
+        stop_threshold_db=stop_threshold_db, silence_s=silence_s,
+        on_triggered=on_started, on_finish_callback=on_finish, **kwargs)
+    rec.start()
+    return rec
+
+
+def test_arm_starts_on_rise_and_stops_when_audio_drops(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.0
+    started = threading.Event()
+    done = threading.Event()
+    result = {}
+
+    def on_finish(path, error):
+        result["path"], result["error"] = path, error
+        done.set()
+
+    rec = _gated(tmp_path, "mic", started.set, on_finish)
+    time.sleep(0.4)  # a long quiet stretch must not end up in the file
+    assert not started.is_set()
+    fake_sc.mic.amplitude = 0.5
+    assert started.wait(5), "the rise never started the recording"
+    time.sleep(0.15)
+    fake_sc.mic.amplitude = 0.0
+    assert done.wait(10), "quiet audio did not stop the recording"
+    assert not result["error"]
+    data, sr = sf.read(result["path"])
+    mono = data if data.ndim == 1 else np.abs(data).max(axis=1)
+    loud = np.flatnonzero(np.abs(mono) > 0.1)
+    assert len(loud), "the tone was clipped off"
+    assert loud[0] / sr < 0.5, "the wait before the rise was recorded"
+    assert abs(dominant_freq(data, sr) - 440) < 5
+    rec.join(5)
+
+
+def test_trigger_records_what_you_hear_not_the_mic(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.8
+    fake_sc.loop.amplitude = 0.0
+    started = threading.Event()
+    done = threading.Event()
+    result = {}
+
+    def on_finish(path, error):
+        result["path"], result["error"] = path, error
+        done.set()
+
+    rec = _gated(tmp_path, "loopback", started.set, on_finish, silence_s=0.3)
+    deadline = time.time() + 5
+    while time.time() < deadline and not rec.recorders:
+        time.sleep(0.02)
+    assert rec.recorders[0].device.name == "Fake Speakers"
+    assert rec.temp_files == []
+    time.sleep(0.25)
+    assert not started.is_set(), "the microphone started a loopback arm"
+    assert list(tmp_path.glob("Recording_*")) == []
+    fake_sc.loop.amplitude = 0.5
+    assert started.wait(5), "earpiece audio never started the recording"
+    time.sleep(0.15)
+    fake_sc.loop.amplitude = 0.0
+    assert done.wait(10), "the recording stayed open after the earpiece went quiet"
+    assert not result["error"]
+    data, sr = sf.read(result["path"])
+    assert abs(dominant_freq(data, sr) - 1000) < 5
+    assert os.path.getsize(result["path"]) > 0
+    rec.join(5)
+
+
+def test_silence_stop_drops_the_quiet_tail(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.5
+    started = threading.Event()
+    done = threading.Event()
+    result = {}
+
+    def on_finish(path, error):
+        result["path"], result["error"] = path, error
+        done.set()
+
+    # The quiet wait is long on purpose. Those samples must not stay in the file.
+    rec = _gated(tmp_path, "mic", started.set, on_finish, silence_s=0.6)
+    assert started.wait(5)
+    time.sleep(0.15)
+    fake_sc.mic.amplitude = 0.0
+    assert done.wait(10)
+    assert not result["error"]
+    data, sr = sf.read(result["path"])
+    mono = data if data.ndim == 1 else data[:, 0]
+    loud = np.flatnonzero(np.abs(mono) > 0.05)
+    assert len(loud)
+    trailing = (len(mono) - 1 - loud[-1]) / sr
+    assert trailing < 0.35, f"left {trailing:.2f}s of silence on the end"
+    rec.join(5)
+
+
+def test_quiet_passage_above_stop_threshold_does_not_end_the_take(fake_sc, tmp_path):
+    """Start at -20 dB, stop only under -50 dB. A level in between keeps going."""
+    fake_sc.mic.amplitude = 0.0
+    started = threading.Event()
+    done = threading.Event()
+
+    def on_finish(path, error):
+        done.set()
+
+    rec = _gated(tmp_path, "mic", started.set, on_finish, silence_s=0.25,
+                 threshold_db=-20, stop_threshold_db=-50)
+    fake_sc.mic.amplitude = 0.5
+    assert started.wait(5)
+    # RMS of a 0.03 sine is about -33 dB: under the start line, over the stop line.
+    fake_sc.mic.amplitude = 0.03
+    time.sleep(0.6)
+    assert rec.is_alive()
+    assert not done.is_set()
+    fake_sc.mic.amplitude = 0.0
+    assert done.wait(10)
+    rec.join(5)
+
+
+def test_armed_mp3_is_written_when_the_take_ends(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.0
+    started = threading.Event()
+    done = threading.Event()
+    result = {}
+
+    def on_finish(path, error):
+        result["path"], result["error"] = path, error
+        done.set()
+
+    rec = _gated(tmp_path, "mic", started.set, on_finish, silence_s=0.3, output_format="mp3")
+    deadline = time.time() + 5
+    while time.time() < deadline and not rec.recorders:
+        time.sleep(0.02)
+    time.sleep(0.15)
+    assert list(tmp_path.glob("Recording_*")) == []
+    fake_sc.mic.amplitude = 0.5
+    assert started.wait(5)
+    time.sleep(0.2)
+    assert list(tmp_path.glob("Recording_*")) == [], "the MP3 was created before the take ended"
+    fake_sc.mic.amplitude = 0.0
+    assert done.wait(10)
+    assert not result["error"]
+    assert result["path"].endswith(".mp3")
+    assert os.path.getsize(result["path"]) > 1000
+    data, sr = sf.read(result["path"])
+    assert len(data) > sr // 2
+    assert abs(dominant_freq(data, sr) - 440) < 5
+    rec.join(5)
+
+
+def test_disarm_before_audio_saves_nothing(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.0
+    done = threading.Event()
+    result = {}
+
+    def on_finish(path, error):
+        result["path"], result["error"] = path, error
+        done.set()
+
+    rec = _gated(tmp_path, "mic", lambda: None, on_finish)
+    time.sleep(0.15)
+    assert not rec.started.is_set()
+    rec.stop()
+    assert done.wait(10)
+    assert result["path"] is None
+    assert result["error"] is None
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_manual_recording_does_not_stop_when_audio_drops(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.5
+    done = threading.Event()
+
+    def on_finish(path, error):
+        done.set()
+
+    rec = audio_recorder.AudioRecorder(
+        mic_id="Fake Mic", source_mode="mic", output_folder=str(tmp_path),
+        output_format="wav", on_finish_callback=on_finish)
+    rec.start()
+    time.sleep(0.2)
+    fake_sc.mic.amplitude = 0.0
+    time.sleep(0.5)
+    assert rec.is_alive()
+    rec.stop()
+    assert done.wait(10)
