@@ -349,3 +349,49 @@ def test_manual_recording_does_not_stop_when_audio_drops(fake_sc, tmp_path):
     assert rec.is_alive()
     rec.stop()
     assert done.wait(10)
+
+
+def test_quiet_stop_releases_the_device_before_the_file_is_saved(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.0
+    started = threading.Event()
+    done = threading.Event()
+    order = []
+    alive = {}
+
+    def on_release():
+        alive["recorders"] = [r.is_alive() for r in rec.recorders]
+        order.append("released")
+
+    def on_finish(path, error):
+        order.append("finished")
+        done.set()
+
+    rec = _gated(tmp_path, "mic", started.set, on_finish, on_capture_released=on_release)
+    time.sleep(0.2)
+    fake_sc.mic.amplitude = 0.5
+    assert started.wait(5)
+    time.sleep(0.12)
+    fake_sc.mic.amplitude = 0.0
+    assert done.wait(10)
+    assert order == ["released", "finished"]
+    assert alive["recorders"] == [False]
+    rec.join(5)
+
+
+def test_manual_stop_does_not_offer_a_rearm(fake_sc, tmp_path):
+    fake_sc.mic.amplitude = 0.0
+    started = threading.Event()
+    done = threading.Event()
+    released = threading.Event()
+
+    rec = _gated(
+        tmp_path, "mic", started.set, lambda path, error: done.set(),
+        silence_s=30, on_capture_released=released.set)
+    time.sleep(0.15)
+    fake_sc.mic.amplitude = 0.5
+    assert started.wait(5)
+    time.sleep(0.1)
+    rec.stop()
+    assert done.wait(10)
+    assert not released.is_set()
+    rec.join(5)

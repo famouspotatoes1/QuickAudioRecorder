@@ -20,9 +20,12 @@ def tray(fake_sc, tmp_path, monkeypatch):
     t.settings_window.lbl_folder.setText(str(tmp_path / "out"))
     t.settings_window.combo_fmt.setCurrentText("WAV")
     yield t
-    if t.recorder:
-        t.recorder.stop()
-        t.recorder.join(10)
+    seen = []
+    for rec in (t.recorder, getattr(t, "saving_recorder", None)):
+        if rec and rec not in seen:
+            seen.append(rec)
+            rec.stop()
+            rec.join(10)
 
 
 def wait_for(cond, timeout=15):
@@ -177,3 +180,68 @@ def test_record_hotkey_while_armed_starts_without_audio(tray, fake_sc, tmp_path)
     saved = list((tmp_path / "out").iterdir())
     assert len(saved) == 1
     assert saved[0].stat().st_size > 0
+
+
+def _saved(tmp_path):
+    out = tmp_path / "out"
+    if not out.exists():
+        return []
+    return list(out.glob("Recording_*"))
+
+
+def test_auto_reset_is_only_available_with_stop_on_quiet(tray):
+    window = tray.settings_window
+    assert window.chk_audio_stop.isChecked()
+    assert window.chk_audio_reset.isEnabled()
+    assert not window.chk_audio_reset.isChecked()
+    window.chk_audio_stop.setChecked(False)
+    assert not window.chk_audio_reset.isEnabled()
+    assert not window.chk_audio_reset.isChecked()
+    window.chk_audio_stop.setChecked(True)
+    window.chk_audio_reset.setChecked(True)
+    assert window.get_settings()["audio_auto_reset"] is True
+
+
+def test_auto_reset_saves_each_stream_and_arms_for_the_next(tray, fake_sc, tmp_path):
+    fake_sc.loop.amplitude = 0.0
+    fake_sc.mic.amplitude = 0.0
+    tray.settings_window.chk_audio_reset.setChecked(True)
+    tray.settings_window.spin_audio_silence.setValue(300)
+    tray.arm_audio()
+    assert wait_for(lambda: tray._armed_waiting())
+
+    fake_sc.loop.amplitude = 0.5
+    assert wait_for(lambda: tray.recorder and tray.recorder.started.is_set())
+    time.sleep(0.12)
+    fake_sc.loop.amplitude = 0.0
+    assert wait_for(lambda: tray._armed_waiting() and len(_saved(tmp_path)) >= 1)
+
+    fake_sc.loop.amplitude = 0.5
+    assert wait_for(lambda: tray.recorder and tray.recorder.started.is_set())
+    time.sleep(0.12)
+    fake_sc.loop.amplitude = 0.0
+    assert wait_for(lambda: tray._armed_waiting() and len(_saved(tmp_path)) >= 2)
+    assert "waiting for audio" in tray.tray_icon.toolTip()
+
+    tray.stop_recording()
+    assert wait_for(lambda: tray.recorder is None)
+    assert tray.tray_icon.toolTip() == "Simple Audio Recorder (Idle)"
+    assert len(_saved(tmp_path)) == 2
+    assert all(path.stat().st_size > 0 for path in _saved(tmp_path))
+
+
+def test_manual_stop_does_not_auto_reset(tray, fake_sc, tmp_path):
+    fake_sc.loop.amplitude = 0.0
+    tray.settings_window.chk_audio_reset.setChecked(True)
+    tray.settings_window.spin_audio_silence.setValue(8000)
+    tray.arm_audio()
+    assert wait_for(lambda: tray._armed_waiting())
+    fake_sc.loop.amplitude = 0.5
+    assert wait_for(lambda: tray.recorder and tray.recorder.started.is_set())
+    time.sleep(0.1)
+    tray.stop_recording()
+    assert wait_for(lambda: tray.recorder is None)
+    assert not tray.action_arm.isChecked()
+    time.sleep(0.4)
+    assert tray.recorder is None
+    assert len(_saved(tmp_path)) == 1

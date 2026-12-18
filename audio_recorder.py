@@ -196,7 +196,8 @@ class AudioRecorder(threading.Thread):
     def __init__(self, mic_id, source_mode, output_folder, output_format="mp3", 
                  normalize=False, mono=False, on_finish_callback=None, on_progress=None,
                  on_notice=None, gated=False, threshold_db=-35, stop_threshold_db=-50,
-                 silence_s=0.6, on_triggered=None, on_auto_stop=None, input_name=None):
+                 silence_s=0.6, on_triggered=None, on_auto_stop=None, input_name=None,
+                 on_capture_released=None):
         super().__init__()
         self.mic_id = mic_id
         self.input_name = input_name
@@ -218,6 +219,9 @@ class AudioRecorder(threading.Thread):
         self.silence_s = max(0.0, float(silence_s or 0))
         self.on_triggered = on_triggered
         self.on_auto_stop = on_auto_stop
+        # Fired after a quiet stop, once the device is closed and before the
+        # file is encoded, so the next take can arm while this one is saved.
+        self.on_capture_released = on_capture_released
         
         self.recording = False
         self.stop_event = threading.Event()
@@ -319,6 +323,14 @@ class AudioRecorder(threading.Thread):
             # 3. Stop capture. Fails only if nothing was captured at all.
             for r in self.recorders:
                 r.stop()
+
+            # The device is free now. A quiet stop can arm the next take
+            # while this one is still being encoded.
+            if self.gated and self.trim_quiet and not self.cancelled and self.on_capture_released:
+                try:
+                    self.on_capture_released()
+                except Exception as e:
+                    print(f"Could not re-arm after the take: {e}")
 
             if not self.started.is_set() or self.cancelled:
                 # Disarmed before the rise: nothing to save.
